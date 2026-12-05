@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Mide</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mide">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#111417">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
+<style>
+:root{--bg:#111417;--panel:#1a1f24;--line:#2c333a;--text:#e6e9ec;--dim:#98a2ad;--accent:#4fb3a9;--err:#ff8a80}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:var(--bg);color:var(--text);font:15px system-ui,-apple-system,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);height:100dvh}
+button,select,input,textarea{font:inherit;color:inherit;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+button{min-height:40px;white-space:nowrap}
+button.primary{background:var(--accent);color:#08211f;border-color:var(--accent);font-weight:600}
+.bar{display:flex;gap:6px;padding:6px;align-items:center;overflow-x:auto;flex:none}
+#project{flex:1;min-width:90px}
+#editor{flex:3;min-height:0;position:relative}
+#editor .CodeMirror{height:100%;font-size:16px}
+#plain{width:100%;height:100%;resize:none;border:0;border-radius:0;font:16px ui-monospace,Menlo,monospace;white-space:pre}
+#console{flex:2;min-height:0;display:flex;flex-direction:column;border-top:1px solid var(--line)}
+#out{flex:1;overflow:auto;padding:8px;font:13px ui-monospace,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+#out .err{color:var(--err)}#out .note{color:var(--dim)}
+#stdin{margin:0 6px 4px;font-size:16px;resize:none;flex:none}
+#keys button{min-width:42px}
+#status{font-size:12px;color:var(--dim);padding:0 8px}
+dialog{margin:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(92vw,360px)}
+dialog input{width:100%;margin:10px 0;font-size:16px}
+dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="bar">
+  <select id="project" aria-label="Project"></select>
+  <button id="newProject">New</button>
+  <button id="delProject" aria-label="Delete project">Delete</button>
+  <button id="run" class="primary">Run</button>
+  <button id="stop" hidden>Stop</button>
+</div>
+<div class="bar">
+  <select id="file" aria-label="File" style="flex:1;min-width:120px"></select>
+  <button id="newFile">+ File</button>
+  <button id="renameFile">Rename</button>
+  <button id="delFile">Remove</button>
+  <button id="copy">Copy</button>
+</div>
+<div id="status" role="status">Loading…</div>
+<div id="editor"><textarea id="plain" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Code"></textarea></div>
+<div class="bar" id="keys"></div>
+<div id="console">
+  <div id="out" aria-live="polite"><span class="note">Python runs on this phone. C++ is compiled online by Compiler Explorer.</span></div>
+  <textarea id="stdin" rows="2" placeholder="Input for input(), one answer per line. Fill in before Run." aria-label="Program input" autocapitalize="off" autocorrect="off"></textarea>
+</div>
+<dialog id="dlg"><form method="dialog"><div id="dlgText"></div><input id="dlgInput" autocapitalize="off" autocorrect="off">
+  <div class="row"><button value="cancel">Cancel</button><button value="ok" class="primary">OK</button></div></form></dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/closebrackets.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PY_BASE = window.PY_BASE || "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/";
+const SAMPLES = {
+  python: {"main.py": 'from greet import greet\n\nname = input("What is your name? ")\nprint(greet(name))\n',
+           "greet.py": 'def greet(name):\n    return f"Hello, {name}!"\n'},
+  cpp: {"main.cpp": '#include <iostream>\n#include <string>\n\nint main() {\n    std::string name;\n    std::getline(std::cin, name);\n    std::cout << "Hello, " << name << "!\\n";\n}\n'}
+};
+
+// ---------- storage: on this device ----------
+let state = {projects: {}, current: null};
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const status = text => $("status").textContent = text;
+function loadLocal() {
+  try { const s = JSON.parse(localStorage.getItem("mide")); if (s && s.projects) state = s; } catch (e) {}
+}
+function saveLocal() {
+  try { localStorage.setItem("mide", JSON.stringify(state)); return true; }
+  catch (e) { status("NOT SAVED: storage is full or blocked"); return false; }
+}
+function touch() { if (saveLocal()) status("Saved on this phone"); }
+
+// ---------- editor ----------
+let cm = null, loading = false;
+function setupEditor() {
+  if (window.CodeMirror) {
+    cm = CodeMirror.fromTextArea($("plain"), {lineNumbers: true, indentUnit: 4, theme: "material-darker",
+      matchBrackets: true, autoCloseBrackets: true, autocapitalize: false, autocorrect: false, spellcheck: false,
+      extraKeys: {Tab: c => c.somethingSelected() ? c.indentSelection("add") : c.replaceSelection("    "), "Ctrl-Enter": run, "Cmd-Enter": run}});
+    cm.on("change", changed);
+  } else $("plain").addEventListener("input", changed);
+}
+const getText = () => cm ? cm.getValue() : $("plain").value;
+function changed() {
+  const p = project();
+  if (loading || !p) return;
+  p.files[p.open] = getText();
+  touch();
+}
+function type(text) {
+  if (cm) { cm.replaceSelection(text); cm.focus(); return; }
+  const t = $("plain");
+  t.setRangeText(text, t.selectionStart, t.selectionEnd, "end"); t.focus(); changed();
+}
+for (const [label, action] of [["Tab", "    "], ["(", "("], [")", ")"], ["[", "["], ["]", "]"], ["{", "{"], ["}", "}"], [":", ":"], [";", ";"],
+    ['"', '"'], ["'", "'"], ["=", "="], ["#", "#"], ["_", "_"], ["<", "<"], [">", ">"],
+    ["←", () => cm && cm.execCommand("goCharLeft")], ["→", () => cm && cm.execCommand("goCharRight")],
+    ["↑", () => cm && cm.execCommand("goLineUp")], ["↓", () => cm && cm.execCommand("goLineDown")],
+    ["Undo", () => cm && cm.undo()], ["Redo", () => cm && cm.redo()], ["Esc", () => document.activeElement.blur()]]) {
+  const b = document.createElement("button");
+  b.textContent = label;
+  b.addEventListener("pointerdown", e => e.preventDefault());
+  b.onclick = () => typeof action === "string" ? type(action) : action();
+  $("keys").append(b);
+}
+
+// ---------- projects and files ----------
+const project = () => state.projects[state.current];
+function ask(text, initial) {  // initial === undefined means a yes/no question
+  return new Promise(resolve => {
+    $("dlgText").textContent = text;
+    $("dlgInput").hidden = initial === undefined;
+    $("dlgInput").value = initial || "";
+    $("dlg").returnValue = "cancel";
+    $("dlg").onclose = () => resolve($("dlg").returnValue === "ok" ? (initial === undefined ? true : $("dlgInput").value.trim()) : null);
+    $("dlg").showModal();
+  });
+}
+$("dlgInput").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); $("dlg").close("ok"); } };
+const safePath = p => !!p && p.length < 200 && !p.includes("\\") && p.split("/").every(x => x && x !== "." && x !== "..");
+const has = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+function options(select, entries, selected) {
+  select.replaceChildren(...entries.map(([value, label]) => new Option(label, value, false, value === selected)));
+}
+function render() {
+  const ids = Object.keys(state.projects);
+  if (!ids.includes(state.current)) state.current = ids[0] || null;
+  options($("project"), ids.map(i => [i, state.projects[i].name]), state.current);
+  const p = project();
+  const files = p ? Object.keys(p.files).sort() : [];
+  if (p && !has(p.files, p.open)) p.open = files[0] || "";
+  options($("file"), files.map(f => [f, f]), p && p.open);
+  loading = true;
+  const text = p && p.open ? p.files[p.open] : "";
+  if (cm) {
+    cm.setOption("mode", p && p.open.endsWith(".py") ? "python" : "text/x-c++src");
+    cm.setOption("readOnly", !(p && p.open));
+    if (cm.getValue() !== text) { cm.setValue(text); cm.clearHistory(); }
+  } else { $("plain").value = text; $("plain").readOnly = !(p && p.open); }
+  loading = false;
+}
+function createProject(name, files) {
+  const id = newId();
+  state.projects[id] = {name, files: {...files}, open: has(files, "main.py") ? "main.py" : Object.keys(files)[0], updated: Date.now()};
+  state.current = id;
+  touch(); render();
+}
+$("project").onchange = e => { state.current = e.target.value; saveLocal(); render(); };
+$("file").onchange = e => { project().open = e.target.value; touch(); render(); };
+$("newProject").onclick = async () => {
+  const name = await ask("New project name. End it with “cpp” for a C++ sample.", "my project");
+  if (name) createProject(name, /cpp|c\+\+/i.test(name) ? SAMPLES.cpp : SAMPLES.python);
+};
+$("delProject").onclick = async () => {
+  const id = state.current;
+  if (!id || !await ask("Delete project “" + project().name + "” permanently?")) return;
+  delete state.projects[id];
+  touch(); render();
+};
+$("newFile").onclick = async () => {
+  const p = project();
+  if (!p) return;
+  const path = await ask("New file name", "new.py");
+  if (!path) return;
+  if (!safePath(path) || has(p.files, path)) return status("That file name is invalid or already used");
+  p.files[path] = ""; p.open = path; touch(); render();
+};
+$("renameFile").onclick = async () => {
+  const p = project();
+  if (!p || !p.open) return;
+  const path = await ask("Rename file", p.open);
+  if (!path || path === p.open) return;
+  if (!safePath(path) || has(p.files, path)) return status("That file name is invalid or already used");
+  p.files[path] = p.files[p.open]; delete p.files[p.open]; p.open = path; touch(); render();
+};
+$("delFile").onclick = async () => {
+  const p = project();
+  if (!p || !p.open || !await ask("Remove file “" + p.open + "” permanently?")) return;
+  delete p.files[p.open]; p.open = ""; touch(); render();
+};
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(getText()); status("File copied"); }
+  catch (e) { status("Copy was blocked; select the text instead"); }
+};
+
+// ---------- Python in a worker, so Stop can end an endless loop ----------
+const HARNESS = `
+import builtins, os, runpy, sys, traceback
+
+def __mide_run(root, entry, answers):
+    answers = list(answers)
+    def fake_input(prompt=""):
+        sys.stdout.write(str(prompt))
+        if not answers:
+            raise EOFError("no more input: add lines in the input box, then Run again")
+        value = answers.pop(0)
+        sys.stdout.write(value + "\\n")
+        return value
+    old_input, old_path, old_cwd, old_argv = builtins.input, sys.path[:], os.getcwd(), sys.argv
+    before = set(sys.modules)
+    builtins.input = fake_input
+    os.chdir(root)
+    sys.path.insert(0, root)
+    sys.argv = [entry]
+    try:
+        runpy.run_path(os.path.join(root, entry), run_name="__main__")
+        return 0
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else int(e.code is not None)
+    except BaseException as e:
+        tb = e.__traceback__
+        while tb and not tb.tb_frame.f_code.co_filename.startswith(root):
+            tb = tb.tb_next
+        sys.stderr.write("".join(traceback.format_exception(type(e), e, tb)).replace(root + "/", ""))
+        return 1
+    finally:
+        builtins.input, sys.path[:], sys.argv = old_input, old_path, old_argv
+        os.chdir(old_cwd)
+        for name in set(sys.modules) - before:
+            if str(getattr(sys.modules[name], "__file__", "")).startswith(root):
+                del sys.modules[name]
+        sys.stdout.flush()
+        sys.stderr.flush()
+`;
+const WORKER = `
+let ready;
+onmessage = async ({data}) => {
+  try {
+    ready = ready || (async () => {
+      const {loadPyodide} = await import(data.base + "pyodide.mjs");
+      const py = await loadPyodide({indexURL: data.base});
+      for (const [set, kind] of [["setStdout", "out"], ["setStderr", "err"]]) {
+        const dec = new TextDecoder();
+        py[set]({write: buf => { postMessage({kind, text: dec.decode(buf, {stream: true})}); return buf.length; }});
+      }
+      py.runPython(data.harness);
+      return py;
+    })();
+    const py = await ready;
+    postMessage({kind: "started"});
+    const root = "/home/pyodide/run" + Date.now();
+    for (const [path, text] of Object.entries(data.files)) {
+      const full = root + "/" + path;
+      py.FS.mkdirTree(full.slice(0, full.lastIndexOf("/")));
+      py.FS.writeFile(full, text);
+    }
+    const fn = py.globals.get("__mide_run"), answers = py.toPy(data.answers);
+    const code = fn(root, data.entry, answers);
+    fn.destroy(); answers.destroy();
+    postMessage({kind: "exit", code});
+  } catch (e) { ready = null; postMessage({kind: "fail", text: String(e)}); }
+};`;
+let worker = null, running = false, printed = 0;
+function print(text, cls) {
+  const span = document.createElement("span");
+  span.textContent = text;
+  if (cls) span.className = cls;
+  $("out").append(span);
+  $("out").scrollTop = $("out").scrollHeight;
+}
+function setRunning(on) { running = on; $("run").hidden = on; $("stop").hidden = !on; }
+function endWorker() { if (worker) worker.terminate(); worker = null; setRunning(false); }
+function run() {
+  const p = project();
+  if (running || !p) return;
+  $("out").replaceChildren();
+  const entry = p.open.endsWith(".py") && p.open !== "greet.py" ? p.open : has(p.files, "main.py") ? "main.py" : p.open;
+  if (!entry.endsWith(".py")) return runCpp(p);
+  document.activeElement.blur();
+  setRunning(true); printed = 0;
+  print((worker ? "Running " : "Loading Python (first run can take a while)… then running ") + entry + "\n", "note");
+  try {
+    worker = worker || new Worker(URL.createObjectURL(new Blob([WORKER], {type: "text/javascript"})));
+  } catch (e) { setRunning(false); return print("This browser blocked the Python worker: " + e + "\n", "err"); }
+  worker.onmessage = ({data}) => {
+    if (data.kind === "out" || data.kind === "err") {
+      printed += data.text.length;
+      if (printed > 200000) { endWorker(); return print("\n[stopped: too much output]\n", "note"); }
+      print(data.text, data.kind === "err" ? "err" : "");
+    } else if (data.kind === "exit") { setRunning(false); print("\n[finished, exit code " + data.code + "]\n", "note"); }
+    else if (data.kind === "fail") { endWorker(); print("Python could not start or run: " + data.text + "\n", "err"); }
+  };
+  worker.onerror = e => { endWorker(); print("Python could not load: " + (e.message || "blocked or offline") + "\n", "err"); };
+  const answers = $("stdin").value ? $("stdin").value.replace(/\n$/, "").split("\n") : [];
+  worker.postMessage({base: PY_BASE, harness: HARNESS, files: p.files, entry, answers});
+}
+// ---------- C++ through the Compiler Explorer API ----------
+const CE_URL = "https://godbolt.org/api/compiler/g162/compile";
+let abort = null;
+const clean = lines => (lines || []).map(l => l.text).join("\n").replace(/\x1b\[[0-9;]*[mK]/g, "");
+function cppRequest(p, stdin) {
+  const names = Object.keys(p.files).sort();
+  const sources = names.filter(n => /\.(cpp|cc|cxx)$/.test(n));
+  const main = sources.find(n => /\bmain\s*\(/.test(p.files[n])) || sources[0];
+  if (!main) return null;
+  // The main file travels as "source"; every other file keeps its own name.
+  const rest = sources.filter(n => n !== main);
+  const args = ["-std=c++20", "-Wall", "-I.", "-Iinclude", ...rest.map(n => /^[\w./-]+$/.test(n) && !n.startsWith("-") ? n : null).filter(Boolean)];
+  return {source: p.files[main], lang: "c++",
+    options: {userArguments: args.join(" "), executeParameters: {args: [], stdin}, compilerOptions: {executorRequest: true},
+      filters: {execute: true}, tools: [], libraries: []},
+    files: names.filter(n => n !== main && n !== "CMakeLists.txt").map(n => ({filename: n, contents: p.files[n]}))};
+}
+async function runCpp(p) {
+  const body = cppRequest(p, $("stdin").value);
+  if (!body) return print("This project has no .cpp file.\n", "note");
+  let agreed = false;
+  try { agreed = localStorage.getItem("mide-cpp-ok") === "1"; } catch (e) {}
+  if (!agreed) {
+    if (!await ask("C++ is compiled online: this project’s files and input are sent to godbolt.org (Compiler Explorer). Continue?")) return;
+    try { localStorage.setItem("mide-cpp-ok", "1"); } catch (e) {}
+  }
+  setRunning(true);
+  print("Compiling online (GCC 16.2, C++20)…\n", "note");
+  const controller = abort = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60000);
+  try {
+    const response = await fetch(CE_URL, {method: "POST", signal: controller.signal,
+      headers: {"Content-Type": "application/json", "Accept": "application/json"}, body: JSON.stringify(body)});
+    if (!response.ok) throw new Error("server answered " + response.status);
+    const r = await response.json();
+    const build = r.buildResult ? clean(r.buildResult.stderr) : "";
+    if (build) print(build + "\n", "err");
+    if (r.didExecute === false) return print("\n[build failed]\n", "note");
+    print(clean(r.stdout));
+    if (r.stderr && r.stderr.length) print("\n" + clean(r.stderr), "err");
+    print("\n[finished, exit code " + r.code + (r.timedOut ? ", timed out" : "") + "]\n", "note");
+  } catch (e) {
+    print((e.name === "AbortError" ? "Stopped." : "Could not reach the C++ compiler: " + e.message) + "\n", "err");
+  } finally { clearTimeout(timer); abort = null; setRunning(false); }
+}
+$("run").onclick = run;
+$("stop").onclick = () => {
+  if (abort) return abort.abort();
+  endWorker(); print("\n[stopped]\n", "note");
+};
+
+// ---------- start ----------
+setupEditor();
+loadLocal();
+if (!Object.keys(state.projects).length) {
+  // A fixed id and old timestamp: a saved account copy of the sample wins over this fresh one.
+  state.projects.sample = {name: "Python sample", files: {...SAMPLES.python}, open: "main.py", updated: 1};
+}
+render();
+status("Ready");
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
