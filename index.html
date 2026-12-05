@@ -289,7 +289,7 @@ function run() {
   setRunning(true); printed = 0;
   print((worker ? "Running " : "Loading Python (first run can take a while)… then running ") + entry + "\n", "note");
   try {
-    worker = worker || new Worker(URL.createObjectURL(new Blob([WORKER], {type: "text/javascript"})));
+    worker = worker || new Worker(URL.createObjectURL(new Blob([WORKER], {type: "text/javascript"})), {type: "module"});
   } catch (e) { setRunning(false); return print("This browser blocked the Python worker: " + e + "\n", "err"); }
   worker.onmessage = ({data}) => {
     if (data.kind === "out" || data.kind === "err") {

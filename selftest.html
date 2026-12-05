@@ -21,6 +21,8 @@ f.onload = async () => {
     log("editor: " + (w.eval("!!cm") ? "CodeMirror" : "plain textarea"));
     w.localStorage.setItem("mide-cpp-ok", "1");
     await attempt("python", w.eval("({...SAMPLES.python})"), "Ada", /\[finished|could not/i);
+    await attempt("python error", {"main.py": "print(1/0)\n"}, "", /\[finished|could not/i);
+    await attempt("python again", {"main.py": "print(sum(range(10)))\n"}, "", /\[finished|could not/i);
     await attempt("multi cpp", {
       "main.cpp": '#include <iostream>\n#include "include/g.hpp"\nint main(){std::string n; std::cin>>n; std::cout<<greet(n)<<"\\n";}\n',
       "include/g.hpp": '#pragma once\n#include <string>\nstd::string greet(const std::string&);\n',
