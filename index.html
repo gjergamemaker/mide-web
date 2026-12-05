@@ -31,7 +31,7 @@ button.primary{background:var(--accent);color:#08211f;border-color:var(--accent)
 #out .err{color:var(--err)}#out .note{color:var(--dim)}
 #stdin{margin:0 6px 4px;font-size:16px;resize:none;flex:none}
 #keys button{min-width:42px}
-#status{font-size:12px;color:var(--dim);padding:0 8px}
+.info{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--dim);padding:0 8px}
 dialog{margin:auto;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:14px;width:min(92vw,360px)}
 dialog input{width:100%;margin:10px 0;font-size:16px}
 dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
@@ -52,7 +52,7 @@ dialog .row{display:flex;gap:8px;justify-content:flex-end;margin-top:8px}
   <button id="delFile">Remove</button>
   <button id="copy">Copy</button>
 </div>
-<div id="status" role="status">Loading…</div>
+<div class="info"><span id="status" role="status">Loading…</span><span id="pystate" role="status"></span></div>
 <div id="editor"><textarea id="plain" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Code"></textarea></div>
 <div class="bar" id="keys"></div>
 <div id="console">
@@ -242,7 +242,22 @@ def __mide_run(root, entry, answers):
         sys.stderr.flush()
 `;
 const WORKER = `
-let ready;
+let ready, got = 0, told = 0;
+// Count downloaded bytes so the page can show progress.
+const realFetch = self.fetch.bind(self);
+self.fetch = async (...args) => {
+  const response = await realFetch(...args);
+  if (!response.ok || !response.body) return response;
+  const counter = new TransformStream({
+    transform(chunk, out) {
+      got += chunk.byteLength;
+      if (Date.now() - told > 200) { told = Date.now(); postMessage({kind: "progress", got}); }
+      out.enqueue(chunk);
+    },
+    flush() { postMessage({kind: "progress", got}); }
+  });
+  return new Response(response.body.pipeThrough(counter), {status: response.status, statusText: response.statusText, headers: response.headers});
+};
 onmessage = async ({data}) => {
   try {
     ready = ready || (async () => {
@@ -256,6 +271,7 @@ onmessage = async ({data}) => {
       return py;
     })();
     const py = await ready;
+    if (data.kind === "load") return postMessage({kind: "ready"});
     postMessage({kind: "started"});
     const root = "/home/pyodide/run" + Date.now();
     for (const [path, text] of Object.entries(data.files)) {
@@ -276,9 +292,63 @@ function print(text, cls) {
   if (cls) span.className = cls;
   $("out").append(span);
   $("out").scrollTop = $("out").scrollHeight;
+  return span;
 }
 function setRunning(on) { running = on; $("run").hidden = on; $("stop").hidden = !on; }
-function endWorker() { if (worker) worker.terminate(); worker = null; setRunning(false); }
+
+// Python is downloaded when the app opens, so Run does not have to wait for it.
+// Size of the files Pyodide 314.0.7 fetches: pyodide.asm.wasm, python_stdlib.zip, pyodide-lock.json.
+const PY_BYTES = window.PY_BYTES || 12262932;
+let pyReady = false, got = 0, since = 0, lastData = 0, loadTimer = null, waitNote = null, entryName = "";
+function pyState(text) {
+  $("pystate").textContent = text;
+  if (waitNote) waitNote.textContent = text + "\n";
+}
+function showLoading() {
+  const percent = Math.min(100, Math.floor(got / PY_BYTES * 100)), now = Date.now();
+  pyState((percent < 100 ? "Downloading Python " + percent + "%" : "Starting Python") + " · " + Math.round((now - since) / 1000) + " s" +
+    (percent < 100 && now - lastData > 20000 ? " · stalled, check your connection" : ""));
+}
+function loaded() {
+  clearInterval(loadTimer);
+  if (waitNote) { waitNote.textContent = "Running " + entryName + "\n"; waitNote = null; }
+  pyReady = true;
+  pyState("Python ready");
+}
+function endWorker() {
+  clearInterval(loadTimer);
+  if (worker) worker.terminate();
+  worker = null; pyReady = false; waitNote = null;
+  pyState("");
+  setRunning(false);
+}
+function pyFailed(message) {
+  const wasRunning = running && !abort;
+  clearInterval(loadTimer);
+  if (worker) worker.terminate();
+  worker = null; pyReady = false; waitNote = null;
+  pyState("Python not loaded");
+  if (wasRunning) { setRunning(false); print(message + "\n", "err"); }
+}
+function startWorker() {
+  if (worker) return;
+  try { worker = new Worker(URL.createObjectURL(new Blob([WORKER], {type: "text/javascript"})), {type: "module"}); }
+  catch (e) { return pyFailed("This browser blocked the Python worker: " + e); }
+  got = 0; since = lastData = Date.now();
+  loadTimer = setInterval(showLoading, 1000); showLoading();
+  worker.onmessage = ({data}) => {
+    if (data.kind === "progress") { got = data.got; lastData = Date.now(); if (!pyReady) showLoading(); }
+    else if (data.kind === "ready" || data.kind === "started") loaded();
+    else if (data.kind === "out" || data.kind === "err") {
+      printed += data.text.length;
+      if (printed > 200000) { endWorker(); return print("\n[stopped: too much output]\n", "note"); }
+      print(data.text, data.kind === "err" ? "err" : "");
+    } else if (data.kind === "exit") { setRunning(false); print("\n[finished, exit code " + data.code + "]\n", "note"); }
+    else if (data.kind === "fail") pyFailed("Python could not start or run: " + data.text);
+  };
+  worker.onerror = e => pyFailed("Python could not load: " + (e.message || "blocked or offline"));
+  worker.postMessage({kind: "load", base: PY_BASE, harness: HARNESS});
+}
 function run() {
   const p = project();
   if (running || !p) return;
@@ -286,22 +356,13 @@ function run() {
   const entry = p.open.endsWith(".py") && p.open !== "greet.py" ? p.open : has(p.files, "main.py") ? "main.py" : p.open;
   if (!entry.endsWith(".py")) return runCpp(p);
   document.activeElement.blur();
-  setRunning(true); printed = 0;
-  print((worker ? "Running " : "Loading Python (first run can take a while)… then running ") + entry + "\n", "note");
-  try {
-    worker = worker || new Worker(URL.createObjectURL(new Blob([WORKER], {type: "text/javascript"})), {type: "module"});
-  } catch (e) { setRunning(false); return print("This browser blocked the Python worker: " + e + "\n", "err"); }
-  worker.onmessage = ({data}) => {
-    if (data.kind === "out" || data.kind === "err") {
-      printed += data.text.length;
-      if (printed > 200000) { endWorker(); return print("\n[stopped: too much output]\n", "note"); }
-      print(data.text, data.kind === "err" ? "err" : "");
-    } else if (data.kind === "exit") { setRunning(false); print("\n[finished, exit code " + data.code + "]\n", "note"); }
-    else if (data.kind === "fail") { endWorker(); print("Python could not start or run: " + data.text + "\n", "err"); }
-  };
-  worker.onerror = e => { endWorker(); print("Python could not load: " + (e.message || "blocked or offline") + "\n", "err"); };
+  setRunning(true); printed = 0; entryName = entry;
+  startWorker();
+  if (!worker) return setRunning(false);
+  if (pyReady) print("Running " + entry + "\n", "note");
+  else { waitNote = print("", "note"); showLoading(); }
   const answers = $("stdin").value ? $("stdin").value.replace(/\n$/, "").split("\n") : [];
-  worker.postMessage({base: PY_BASE, harness: HARNESS, files: p.files, entry, answers});
+  worker.postMessage({kind: "run", base: PY_BASE, harness: HARNESS, files: p.files, entry, answers});
 }
 // ---------- C++ through the Compiler Explorer API ----------
 const CE_URL = "https://godbolt.org/api/compiler/g162/compile";
@@ -365,6 +426,7 @@ render();
 status("Ready");
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+startWorker();
 </script>
 </body>
 </html>
